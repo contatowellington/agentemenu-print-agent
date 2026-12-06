@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// PrintJob representa um job retornado pela API GustaMenu.
+// PrintJob representa um job retornado pela API do AgenteMenu.
 type PrintJob struct {
 	ID           int    `json:"id"`
 	CodigoPedido string `json:"codigo_pedido"`
@@ -43,6 +43,50 @@ type jobsResponse struct {
 	// cai no comportamento legado de alarmar pelos jobs da fila.
 	Events   []OrderEvent   `json:"events"`
 	Settings *AgentSettings `json:"settings"`
+	// Servidor 06/12/2026+: painel do PC e versão publicada do assistente.
+	Panel  *PanelData  `json:"panel"`
+	Update *UpdateInfo `json:"update"`
+}
+
+// PanelData é o resumo do dia mostrado na barra e no painel lateral.
+// Privacidade: só o primeiro nome do cliente e o bairro.
+type PanelData struct {
+	Loja         string       `json:"loja"`
+	PainelURL    string       `json:"painel_url"`
+	ImpressaoURL string       `json:"impressao_url"`
+	Hoje         PanelToday   `json:"hoje"`
+	Pedidos      []PanelOrder `json:"pedidos"`
+	AtualizadoEm string       `json:"atualizado_em"`
+}
+
+type PanelToday struct {
+	Pedidos   int    `json:"pedidos"`
+	Vendido   string `json:"vendido"`
+	Esperando int    `json:"esperando"`
+	Fila      int    `json:"fila"`
+}
+
+type PanelOrder struct {
+	ID        int    `json:"id"`
+	Codigo    string `json:"codigo"`
+	Hora      string `json:"hora"`
+	Cliente   string `json:"cliente"`
+	Tipo      string `json:"tipo"` // entrega | retirada
+	Bairro    string `json:"bairro"`
+	Total     string `json:"total"`
+	Pagamento string `json:"pagamento"`
+	Pago      bool   `json:"pago"`
+	Etapa     string `json:"etapa"`
+	EtapaCod  string `json:"etapa_cod"`
+	Impressao string `json:"impressao"` // impresso | pendente | processando | falhou | ""
+}
+
+// UpdateInfo é a versão publicada (api/print_agent_release.json no servidor).
+type UpdateInfo struct {
+	Versao  string `json:"versao"`
+	URL     string `json:"url"`
+	SHA256  string `json:"sha256"`
+	Tamanho int64  `json:"tamanho"`
 }
 
 type reportRequest struct {
@@ -60,6 +104,8 @@ func fetchJobs(cfg Config) (*jobsResponse, error) {
 	params := url.Values{}
 	params.Set("device_token", cfg.DeviceToken)
 	params.Set("limit", "10")
+	params.Set("agent_version", appVersion)
+	params.Set("painel", "1")
 
 	resp, err := httpClient.Get(cfg.APIEndpoint + "?" + params.Encode())
 	if err != nil {
@@ -69,7 +115,7 @@ func fetchJobs(cfg Config) (*jobsResponse, error) {
 
 	switch resp.StatusCode {
 	case 401, 403:
-		return nil, fmt.Errorf("assistente não autorizado — verifique o código do assistente")
+		return nil, fmt.Errorf("código do assistente não autorizado")
 	case 200:
 		// ok
 	default:
@@ -111,5 +157,31 @@ func reportJob(cfg Config, jobID int, status, errMsg string) error {
 		return fmt.Errorf("report retornou status %d", resp.StatusCode)
 	}
 
+	return nil
+}
+
+// postAction pede uma ação ao servidor: "reimprimir" (pedidoID) ou "teste".
+func postAction(cfg Config, acao string, pedidoID int) error {
+	payload := map[string]any{"device_token": cfg.DeviceToken, "acao": acao}
+	if pedidoID > 0 {
+		payload["pedido_id"] = pedidoID
+	}
+	body, _ := json.Marshal(payload)
+	resp, err := httpClient.Post(cfg.APIEndpoint, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var r struct {
+		OK      bool   `json:"ok"`
+		Message string `json:"message"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&r)
+	if resp.StatusCode != 200 || !r.OK {
+		if r.Message != "" {
+			return fmt.Errorf("%s", r.Message)
+		}
+		return fmt.Errorf("servidor respondeu %d", resp.StatusCode)
+	}
 	return nil
 }

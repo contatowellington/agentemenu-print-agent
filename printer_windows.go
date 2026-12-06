@@ -41,8 +41,8 @@ type printerInfo4 struct {
 
 // Comandos ESC/POS para impressoras térmicas.
 var (
-	escInit = []byte{0x1B, 0x40}             // ESC @ — inicializa impressora
-	escCut  = []byte{0x1D, 0x56, 0x00}       // GS V 0 — corta o papel
+	escInit = []byte{0x1B, 0x40}       // ESC @ — inicializa impressora
+	escCut  = []byte{0x1D, 0x56, 0x00} // GS V 0 — corta o papel
 )
 
 // printJob imprime um job na impressora configurada (ou na padrão do sistema).
@@ -204,7 +204,7 @@ func rawPrint(printerName string, data []byte) error {
 	}
 	defer procClosePrinter.Call(hPrinter)
 
-	docName, _ := syscall.UTF16PtrFromString("GustaMenu Cupom")
+	docName, _ := syscall.UTF16PtrFromString("AgenteMenu Cupom")
 	rawType, _ := syscall.UTF16PtrFromString("RAW")
 	di := docInfo1W{
 		pDocName:  docName,

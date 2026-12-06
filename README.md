@@ -1,67 +1,49 @@
-# GustaMenu — Assistente de Impressão (Go)
+# AgenteMenu — Assistente de Impressão (Windows)
 
-Aplicação **oficial** de desktop (Windows) que supre o GustaMenu: busca os
-pedidos na fila de impressão, imprime o cupom na impressora térmica e avisa o
-lojista com **alarme sonoro + visual** quando chega pedido novo.
+Programa oficial do **AgenteMenu** (serviço do Grupo GustaMenu) para o computador
+do balcão: imprime os pedidos na impressora térmica e avisa a loja quando chega
+pedido. Escrito em **Go**: um único `.exe`, sem nada para instalar antes.
 
-Escrita em **Go** — gera um único `.exe`, sem runtime para instalar.
+## O que aparece na tela
 
-## Recursos
+- **Barra compacta (300×56)** no canto da tela, sempre visível e sem roubar o
+  foco de quem está digitando. Mostra pedidos e vendas de hoje; fica
+  **amarela** com pedido novo, **verde** com pagamento confirmado e **pisca**
+  enquanto o alarme toca. A bolinha mostra a saúde: verde (ok), vermelha
+  (internet, código ou impressora com problema), cinza (falta configurar).
+- **Painel lateral (380 px)**, ao clicar na barra: aviso do pedido novo com
+  **Silenciar**, resumo do dia (pedidos, vendido, para aceitar), lista dos
+  pedidos de hoje (hora, número, primeiro nome, entrega/retirada e bairro,
+  valor, pagamento, etapa, situação da impressão) com **Reimprimir**, impressora
+  em uso, **Abrir painel da loja** e **Imprimir teste**.
+- Ícone da Dora perto do relógio, com o menu completo.
 
-- **Círculo flutuante (GARNET)** sempre-no-topo, arrastável, mostrando o
-  contador de pedidos e o status. Pisca em vermelho (**"PEDIDO! NOVO"**) quando
-  chega pedido.
-- **Ícone na bandeja**, ao lado do relógio, com menu (Configurar, Imprimir
-  teste, Silenciar alarme, Abrir log, Sair).
-- **Alarme intermitente** ao chegar pedido novo. Toca em loop até ser
-  silenciado (clique no círculo ou menu **Silenciar**) ou até o limite de
-  segundos configurado (padrão **60s**).
-- **Impressão automática** em background com reporte de status à API.
-- **Inicia com o Windows** (opcional).
-- Instância única (não abre duas vezes).
+Privacidade: o painel recebe só o **primeiro nome** e o **bairro** do cliente.
 
-## Configuração
+## Instalação e atualização
 
-Pelo círculo (duplo-clique / menu **Configurar…**) ou pelo menu da bandeja:
+1. Baixe `AgenteMenu-PrintAgent-vX.Y.Z.exe` no painel da loja (Impressão).
+2. Na primeira vez o Windows pode mostrar "O Windows protegeu o computador":
+   **Mais informações → Executar assim mesmo** (o arquivo não é assinado).
+3. O assistente se copia para `%LOCALAPPDATA%\AgenteMenu\PrintAgent`, cria o
+   atalho no menu Iniciar, entra em "Aplicativos instalados" e abre com o
+   Windows. Não pede administrador.
+4. Cole o código gerado no painel da loja e escolha a impressora.
 
-- Código do assistente (token do dispositivo)
-- Endpoint da API (padrão `https://gustamenu.com.br/api/print_jobs.php`)
-- Impressora térmica
-- Intervalo de consulta (3–60 s)
-- Alarme sonoro ligado/desligado e duração (5–600 s)
-- Iniciar com o Windows
+Versões novas chegam sozinhas: o servidor informa a versão publicada
+(`api/print_agent_release.json`), o assistente baixa do GitHub, **confere o
+SHA-256** e troca o próprio `.exe`. Quem vem da versão GustaMenu 1.6 tem a
+configuração migrada automaticamente (código, impressora e endereço novo
+`agentemenu.com.br`); a 1.6 é fechada e sai do início do Windows.
 
-As preferências ficam em `%APPDATA%\GustaMenu\PrintAgent\settings.json`.
+## Build
 
-## Compilar
-
-Pré-requisitos: Go 1.21+ e (opcional) Inno Setup 6 para o instalador.
-
-```bat
+```
 build.bat
 ```
 
-Gera `GustaMenu.PrintAgent.exe` e, se o Inno Setup estiver instalado, o
-instalador em `installer\Output\`.
+Requer Go 1.21+. Gera `AgenteMenu.PrintAgent.exe` e mostra o SHA-256, que vai
+no `print_agent_release.json` do servidor junto com a URL da release.
 
-Manualmente:
-
-```bat
-set GOOS=windows
-set GOARCH=amd64
-set CGO_ENABLED=0
-go build -ldflags="-s -w -H windowsgui" -o GustaMenu.PrintAgent.exe .
-```
-
-## Instalador
-
-O script `installer\gustamenu.iss` (Inno Setup) empacota o `.exe` + ícone,
-cria atalhos e configura a desinstalação. Para gerar:
-
-```bat
-iscc installer\gustamenu.iss
-```
-
-## Versão
-
-1.6.0
+Teste local sem instalar nada: `AGENTEMENU_DEV=1` e `AGENTEMENU_CONFIG_DIR`
+apontando para uma pasta com `settings.json` de teste.

@@ -4,6 +4,7 @@ package main
 
 import (
 	"log"
+	"strings"
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
@@ -23,6 +24,7 @@ func runSettingsDialog(owner walk.Form, current Config) (bool, Config) {
 	var startupCheck *walk.CheckBox
 	var alarmCheck *walk.CheckBox
 	var alarmSecondsEdit *walk.NumberEdit
+	var updateCheck *walk.CheckBox
 
 	printers := installedPrinters()
 
@@ -36,11 +38,11 @@ func runSettingsDialog(owner walk.Form, current Config) (bool, Config) {
 	}
 
 	err := (Dialog{
-		AssignTo:  &dlg,
-		Title:     "GustaMenu — Configurar Assistente",
-		MinSize:   Size{Width: 520, Height: 520},
-		MaxSize:   Size{Width: 520, Height: 520},
-		Layout:    VBox{Margins: Margins{Left: 16, Right: 16, Top: 16, Bottom: 16}},
+		AssignTo: &dlg,
+		Title:    "AgenteMenu — Configurar o assistente",
+		MinSize:  Size{Width: 540, Height: 600},
+		MaxSize:  Size{Width: 540, Height: 600},
+		Layout:   VBox{Margins: Margins{Left: 16, Right: 16, Top: 16, Bottom: 16}},
 		Children: []Widget{
 
 			// Cabeçalho
@@ -48,7 +50,7 @@ func runSettingsDialog(owner walk.Form, current Config) (bool, Config) {
 				Layout: VBox{MarginsZero: true, SpacingZero: true},
 				Children: []Widget{
 					Label{
-						Text: "Assistente de Impressão GustaMenu",
+						Text: "Assistente de Impressão AgenteMenu",
 						Font: Font{Bold: true, PointSize: 14},
 					},
 					Label{
@@ -61,9 +63,6 @@ func runSettingsDialog(owner walk.Form, current Config) (bool, Config) {
 			Composite{
 				Layout: Grid{Columns: 2, Spacing: 6},
 				Children: []Widget{
-					Label{Text: "Endpoint da API:"},
-					LineEdit{AssignTo: &endpointEdit, Text: current.APIEndpoint},
-
 					Label{Text: "Código do Assistente Windows:"},
 					LineEdit{
 						AssignTo:     &tokenEdit,
@@ -87,7 +86,7 @@ func runSettingsDialog(owner walk.Form, current Config) (bool, Config) {
 						MaxValue: 60,
 					},
 
-					Label{Text: "Duração do alarme (segundos):"},
+					Label{Text: "Duração do alarme de teste (segundos):"},
 					NumberEdit{
 						AssignTo: &alarmSecondsEdit,
 						Value:    float64(current.NormalizedAlarmSeconds()),
@@ -108,6 +107,25 @@ func runSettingsDialog(owner walk.Form, current Config) (bool, Config) {
 				AssignTo: &alarmCheck,
 				Text:     "Alarme sonoro ao chegar pedido novo",
 				Checked:  current.AlarmEnabled,
+			},
+
+			CheckBox{
+				AssignTo: &updateCheck,
+				Text:     "Atualizar sozinho quando sair versão nova (recomendado)",
+				Checked:  !current.NoAutoUpdate,
+			},
+
+			Composite{
+				Layout: Grid{Columns: 2, Spacing: 6, MarginsZero: true},
+				Children: []Widget{
+					Label{Text: "Servidor:", TextColor: walk.RGB(0x70, 0x70, 0x70)},
+					LineEdit{AssignTo: &endpointEdit, Text: current.APIEndpoint},
+				},
+			},
+
+			Label{
+				Text:      "Versão " + appVersion + " · AgenteMenu, serviço do Grupo GustaMenu",
+				TextColor: walk.RGB(0x70, 0x70, 0x70),
 			},
 
 			VSpacer{},
@@ -132,21 +150,22 @@ func runSettingsDialog(owner walk.Form, current Config) (bool, Config) {
 					PushButton{
 						Text: "Salvar",
 						OnClicked: func() {
-							newCfg := Config{
-								APIEndpoint:      endpointEdit.Text(),
-								DeviceToken:      tokenEdit.Text(),
-								Printer:          printerCombo.Text(),
-								PollSeconds:      int(pollEdit.Value()),
-								StartWithWindows: startupCheck.Checked(),
-								AlarmEnabled:     alarmCheck.Checked(),
-								AlarmSeconds:     int(alarmSecondsEdit.Value()),
-							}
+							// Parte da config atual para não perder a posição da barra.
+							newCfg, _ := loadConfig()
+							newCfg.APIEndpoint = migrateEndpoint(strings.TrimSpace(endpointEdit.Text()))
+							newCfg.DeviceToken = strings.TrimSpace(tokenEdit.Text())
+							newCfg.Printer = printerCombo.Text()
+							newCfg.PollSeconds = int(pollEdit.Value())
+							newCfg.StartWithWindows = startupCheck.Checked()
+							newCfg.AlarmEnabled = alarmCheck.Checked()
+							newCfg.AlarmSeconds = int(alarmSecondsEdit.Value())
+							newCfg.NoAutoUpdate = !updateCheck.Checked()
 							log.Printf("[settings] Salvar clicado: token_len=%d endpoint=%q printer=%q valid=%v",
 								len(newCfg.DeviceToken), newCfg.APIEndpoint, newCfg.Printer, newCfg.IsValid())
 							if !newCfg.IsValid() {
 								walk.MsgBox(
 									dlg,
-									"GustaMenu",
+									appName,
 									"Preencha o código do assistente.",
 									walk.MsgBoxIconWarning,
 								)
@@ -156,7 +175,7 @@ func runSettingsDialog(owner walk.Form, current Config) (bool, Config) {
 							// fechamento do modal encerrar a thread, a config já
 							// está gravada e o worker já recebeu a atualização.
 							if err := saveConfig(newCfg); err != nil {
-								walk.MsgBox(dlg, "GustaMenu",
+								walk.MsgBox(dlg, appName,
 									"Erro ao salvar configuração:\n"+err.Error(),
 									walk.MsgBoxIconWarning)
 								return
@@ -176,7 +195,7 @@ func runSettingsDialog(owner walk.Form, current Config) (bool, Config) {
 	}).Create(owner)
 
 	if err != nil {
-		walk.MsgBox(owner, "GustaMenu", "Erro ao abrir configurações:\n"+err.Error(), walk.MsgBoxIconWarning)
+		walk.MsgBox(owner, appName, "Erro ao abrir configurações:\n"+err.Error(), walk.MsgBoxIconWarning)
 		return false, current
 	}
 

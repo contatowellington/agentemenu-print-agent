@@ -9,7 +9,14 @@ import (
 	"strings"
 )
 
-// Config armazena as configurações do assistente de impressão GustaMenu.
+// Marca e endereços do Assistente de Impressão AgenteMenu (serviço do Grupo GustaMenu).
+const (
+	appName         = "AgenteMenu"
+	appTitle        = "Assistente de Impressão AgenteMenu"
+	defaultEndpoint = "https://agentemenu.com.br/api/print_jobs.php"
+)
+
+// Config armazena as configurações do assistente de impressão.
 type Config struct {
 	APIEndpoint      string `json:"api_endpoint"`
 	DeviceToken      string `json:"device_token"`
@@ -18,9 +25,14 @@ type Config struct {
 	StartWithWindows bool   `json:"start_with_windows"`
 	// Alarme sonoro + visual ao chegar pedido novo.
 	AlarmEnabled bool `json:"alarm_enabled"`
-	// Duração máxima do alarme intermitente, em segundos. O alarme toca em
-	// loop até ser silenciado (clique no círculo / menu) ou até este limite.
+	// Duração máxima do alarme de teste/legado, em segundos.
 	AlarmSeconds int `json:"alarm_seconds"`
+	// Posição da barra na tela (pixels). Zero = canto superior direito.
+	BarX   int  `json:"bar_x,omitempty"`
+	BarY   int  `json:"bar_y,omitempty"`
+	BarSet bool `json:"bar_set,omitempty"`
+	// Atualização automática (padrão ligada).
+	NoAutoUpdate bool `json:"no_auto_update,omitempty"`
 }
 
 // IsValid retorna true se os campos obrigatórios estão preenchidos.
@@ -50,13 +62,25 @@ func (c Config) NormalizedAlarmSeconds() int {
 	return c.AlarmSeconds
 }
 
-// configDir retorna o diretório de configuração do assistente.
-func configDir() string {
+func userConfigBase() string {
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		dir = "."
 	}
-	return filepath.Join(dir, "GustaMenu", "PrintAgent")
+	return dir
+}
+
+// configDir retorna o diretório de configuração do assistente.
+func configDir() string {
+	if d := os.Getenv("AGENTEMENU_CONFIG_DIR"); d != "" { // só para testes
+		return d
+	}
+	return filepath.Join(userConfigBase(), "AgenteMenu", "PrintAgent")
+}
+
+// legacyConfigDir é a pasta das versões até 1.6 (marca GustaMenu).
+func legacyConfigDir() string {
+	return filepath.Join(userConfigBase(), "GustaMenu", "PrintAgent")
 }
 
 // configPath retorna o caminho completo do arquivo de configuração.
@@ -67,12 +91,41 @@ func configPath() string {
 // defaultConfig retorna a configuração padrão.
 func defaultConfig() Config {
 	return Config{
-		APIEndpoint:      "https://gustamenu.com.br/api/print_jobs.php",
+		APIEndpoint:      defaultEndpoint,
 		PollSeconds:      5,
 		StartWithWindows: true,
 		AlarmEnabled:     true,
 		AlarmSeconds:     60,
 	}
+}
+
+// migrateLegacyConfig copia o settings.json da pasta antiga (GustaMenu) para a
+// nova (AgenteMenu) na primeira execução da 1.7 — a loja não precisa colar o
+// código de novo nem escolher a impressora outra vez.
+func migrateLegacyConfig() {
+	if _, err := os.Stat(configPath()); err == nil {
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(legacyConfigDir(), "settings.json"))
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(configDir(), 0755); err != nil {
+		return
+	}
+	if err := os.WriteFile(configPath(), data, 0600); err == nil {
+		log.Printf("[config] configuração migrada da pasta GustaMenu")
+	}
+}
+
+// migrateEndpoint troca os domínios antigos (borapede.com.br, gustamenu.com.br)
+// pelo agentemenu.com.br — o mesmo cadastro de dispositivos vale nos dois.
+func migrateEndpoint(ep string) string {
+	l := strings.ToLower(ep)
+	if ep == "" || strings.Contains(l, "borapede.com.br") || strings.Contains(l, "gustamenu.com.br") {
+		return defaultEndpoint
+	}
+	return ep
 }
 
 // loadConfig lê a configuração do disco. Se não existir, retorna os defaults.
@@ -91,19 +144,10 @@ func loadConfig() (Config, error) {
 		return defaultConfig(), fmt.Errorf("config inválida: %w", err)
 	}
 
-	if cfg.APIEndpoint == "" {
-		cfg.APIEndpoint = defaultConfig().APIEndpoint
-	}
-	// Migra endpoints do domínio antigo (borapede.com.br tem certificado TLS
-	// de outro domínio e não responde) para o novo gustamenu.com.br.
-	if strings.Contains(cfg.APIEndpoint, "borapede.com.br") {
-		cfg.APIEndpoint = defaultConfig().APIEndpoint
-	}
+	cfg.APIEndpoint = migrateEndpoint(cfg.APIEndpoint)
 	if cfg.AlarmSeconds == 0 {
 		cfg.AlarmSeconds = defaultConfig().AlarmSeconds
 	}
-
-	log.Printf("[config] loadConfig token_len=%d endpoint=%q", len(cfg.DeviceToken), cfg.APIEndpoint)
 	return cfg, nil
 }
 
@@ -117,7 +161,6 @@ func saveConfig(cfg Config) error {
 		return err
 	}
 	err = os.WriteFile(configPath(), data, 0600)
-	log.Printf("[config] saveConfig token_len=%d printer=%q path=%q err=%v",
-		len(cfg.DeviceToken), cfg.Printer, configPath(), err)
+	log.Printf("[config] saveConfig token_len=%d printer=%q err=%v", len(cfg.DeviceToken), cfg.Printer, err)
 	return err
 }

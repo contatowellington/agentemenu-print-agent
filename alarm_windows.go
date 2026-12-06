@@ -22,8 +22,7 @@ const alarmGap = 500 * time.Millisecond
 
 // Alarm toca um alarme sonoro intermitente em background.
 //
-// Diferente da versão Python (que repetia um número fixo de vezes), aqui o
-// alarme toca em loop contínuo até ser silenciado (Stop) ou até o limite de
+// O alarme toca em loop contínuo até ser silenciado (Stop) ou até o limite de
 // segundos informado em Start expirar.
 type Alarm struct {
 	mu      sync.Mutex

@@ -15,6 +15,9 @@ type StageEvent struct {
 	Estagio string
 	Count   int
 	Alarm   bool
+	// Pedido mais recente do lote (para o aviso da barra) e seu id.
+	Codigo   string
+	PedidoID int
 }
 
 // PrintWorker gerencia o loop de polling e impressão em background.
@@ -26,6 +29,9 @@ type PrintWorker struct {
 	stages    chan StageEvent
 	health    chan string
 	alerts    chan string
+	panel     chan *PanelData
+	updates   chan *UpdateInfo
+	kick      chan struct{}
 	done      chan struct{}
 	once      sync.Once
 	// alerted: jobs que já contaram/alarmaram nesta sessão (não recontar).
@@ -54,6 +60,9 @@ func NewPrintWorker(cfg Config) *PrintWorker {
 		stages:         make(chan StageEvent, 16),
 		health:         make(chan string, 16),
 		alerts:         make(chan string, 8),
+		panel:          make(chan *PanelData, 4),
+		updates:        make(chan *UpdateInfo, 2),
+		kick:           make(chan struct{}, 1),
 		done:           make(chan struct{}),
 		alerted:        make(map[int]bool),
 		seenEvents:     make(map[string]bool),
@@ -97,6 +106,27 @@ func (w *PrintWorker) AlertCh() <-chan string {
 	return w.alerts
 }
 
+// PanelCh entrega o resumo do dia a cada consulta (servidor 06/12/2026+).
+func (w *PrintWorker) PanelCh() <-chan *PanelData { return w.panel }
+
+// UpdateCh entrega a versão publicada do assistente (para a atualização automática).
+func (w *PrintWorker) UpdateCh() <-chan *UpdateInfo { return w.updates }
+
+// Kick antecipa a próxima consulta (ex.: depois de pedir uma reimpressão).
+func (w *PrintWorker) Kick() {
+	select {
+	case w.kick <- struct{}{}:
+	default:
+	}
+}
+
+// Config devolve a configuração em uso.
+func (w *PrintWorker) Config() Config {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.cfg
+}
+
 // Start inicia o loop de polling (idempotente).
 func (w *PrintWorker) Start() {
 	w.once.Do(func() {
@@ -133,6 +163,7 @@ func (w *PrintWorker) run() {
 		select {
 		case <-w.done:
 			return
+		case <-w.kick:
 		case <-time.After(time.Duration(cfg.NormalizedPollSeconds()) * time.Second):
 		}
 	}
@@ -155,6 +186,19 @@ func (w *PrintWorker) doPoll(cfg Config) {
 		w.publish("Conectado.")
 	}
 	w.signalHealthAuto()
+
+	if resp.Panel != nil {
+		select {
+		case w.panel <- resp.Panel:
+		default:
+		}
+	}
+	if resp.Update != nil {
+		select {
+		case w.updates <- resp.Update:
+		default:
+		}
+	}
 
 	// Servidor novo entrega eventos do ciclo do pedido + alarmes por estágio.
 	// Servidor antigo (sem settings) cai no comportamento legado por jobs.
@@ -183,6 +227,7 @@ func (w *PrintWorker) doPoll(cfg Config) {
 // aceite de um pedido antigo calaria o alarme do pedido recém-chegado.
 func (w *PrintWorker) handleEvents(s *AgentSettings, events []OrderEvent) {
 	criados, pagos, aceitos := 0, 0, 0
+	var lastCriado, lastPago OrderEvent
 	for _, ev := range events {
 		key := fmt.Sprintf("%d:%s", ev.PedidoID, ev.Estagio)
 		if w.seenEvents[key] {
@@ -192,8 +237,10 @@ func (w *PrintWorker) handleEvents(s *AgentSettings, events []OrderEvent) {
 		switch ev.Estagio {
 		case "criado":
 			criados++
+			lastCriado = ev
 		case "pago":
 			pagos++
+			lastPago = ev
 		case "aceito":
 			aceitos++
 		}
@@ -201,11 +248,11 @@ func (w *PrintWorker) handleEvents(s *AgentSettings, events []OrderEvent) {
 
 	if criados > 0 {
 		w.publish(fmt.Sprintf("%d pedido(s) novo(s).", criados))
-		w.signalStage(StageEvent{Estagio: "criado", Count: criados, Alarm: s.AlarmePedidoCriado == 1})
+		w.signalStage(StageEvent{Estagio: "criado", Count: criados, Alarm: s.AlarmePedidoCriado == 1, Codigo: lastCriado.CodigoPedido, PedidoID: lastCriado.PedidoID})
 	}
 	if pagos > 0 {
 		w.publish(fmt.Sprintf("%d pagamento(s) confirmado(s).", pagos))
-		w.signalStage(StageEvent{Estagio: "pago", Count: pagos, Alarm: s.AlarmePagamento == 1})
+		w.signalStage(StageEvent{Estagio: "pago", Count: pagos, Alarm: s.AlarmePagamento == 1, Codigo: lastPago.CodigoPedido, PedidoID: lastPago.PedidoID})
 	}
 	if aceitos > 0 && criados == 0 && pagos == 0 {
 		w.signalStage(StageEvent{Estagio: "aceito", Count: aceitos})
@@ -252,7 +299,7 @@ func (w *PrintWorker) doJob(cfg Config, job PrintJob) {
 		// continua sendo tentada nas próximas consultas (auto-retry).
 		if !w.failedNotified[job.ID] {
 			w.failedNotified[job.ID] = true
-			w.publish("Impressora indisponível — verifique em Configurar.")
+			w.publish("Impressora com problema")
 			w.signalAlert("Não consegui imprimir o pedido " + job.CodigoPedido + ".\n" +
 				"A impressora pode estar desligada, desconectada, sem papel ou não instalada.\n" +
 				"Assim que ela voltar, imprimo sozinho — ou abra Configurar para trocar a impressora.")
@@ -266,7 +313,11 @@ func (w *PrintWorker) doJob(cfg Config, job PrintJob) {
 	// Sucesso — limpa o estado de falha e reporta.
 	w.printerBad = false
 	delete(w.failedNotified, job.ID)
-	w.publish("Pedido " + job.CodigoPedido + " impresso.")
+	if job.CodigoPedido == "TESTE" {
+		w.publish("Teste impresso")
+	} else {
+		w.publish("Pedido " + job.CodigoPedido + " impresso")
+	}
 	log.Printf("[job %d] impresso (%dx)", job.ID, copies)
 	if err := reportJob(cfg, job.ID, "impresso", ""); err != nil {
 		log.Printf("[job %d] report: %v", job.ID, err)

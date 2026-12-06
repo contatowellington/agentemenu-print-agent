@@ -3,84 +3,217 @@
 package main
 
 import (
+	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
-	kernel32          = syscall.NewLazyDLL("kernel32.dll")
-	procCreateMutexW  = kernel32.NewProc("CreateMutexW")
-
-	advapi32             = syscall.NewLazyDLL("advapi32.dll")
-	procRegOpenKeyExW    = advapi32.NewProc("RegOpenKeyExW")
-	procRegSetValueExW   = advapi32.NewProc("RegSetValueExW")
-	procRegDeleteValueW  = advapi32.NewProc("RegDeleteValueW")
-	procRegCloseKey      = advapi32.NewProc("RegCloseKey")
+	kernel32         = syscall.NewLazyDLL("kernel32.dll")
+	procCreateMutexW = kernel32.NewProc("CreateMutexW")
 )
 
 const (
-	hkeyCurrentUser  = uintptr(0x80000001)
-	keySetValue      = uintptr(0x0002)
-	regSZ            = uintptr(1)
 	errorAlreadyExists = syscall.Errno(183)
+	runKey             = `Software\Microsoft\Windows\CurrentVersion\Run`
+	runValue           = "AgenteMenuPrintAgent"
+	legacyRunValue     = "GustaMenuPrintAgent"
+	uninstallKey       = `Software\Microsoft\Windows\CurrentVersion\Uninstall\AgenteMenuPrintAgent`
+	exeName            = "AgenteMenu.PrintAgent.exe"
+	legacyExeName      = "GustaMenu.PrintAgent.exe"
 )
 
 var singleInstanceHandle uintptr
 
-// acquireSingleInstance cria um mutex global para garantir uma única instância.
-// Retorna false se o app já estiver em execução.
-func acquireSingleInstance() bool {
-	name, _ := syscall.UTF16PtrFromString("Global\\GustaMenuPrintAgent")
-	h, _, lastErr := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(name)))
+func tryMutex(name string) (uintptr, bool) {
+	n, _ := syscall.UTF16PtrFromString(name)
+	h, _, lastErr := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(n)))
 	if h == 0 {
-		return true // falha ao criar mutex — permite executar
+		return 0, true
 	}
 	if lastErr == errorAlreadyExists {
 		syscall.CloseHandle(syscall.Handle(h))
+		return 0, false
+	}
+	return h, true
+}
+
+// acquireSingleInstance garante uma única instância. Depois de uma
+// atualização, a versão nova espera a antiga fechar (até 15 s).
+func acquireSingleInstance(waitForOld bool) bool {
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if h, ok := tryMutex(`Global\AgenteMenuPrintAgent`); ok {
+			singleInstanceHandle = h
+			return true
+		}
+		if !waitForOld || time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// installDir: pasta do usuário — instalar e atualizar não pede administrador.
+func installDir() string {
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		base = userConfigBase()
+	}
+	return filepath.Join(base, "AgenteMenu", "PrintAgent")
+}
+
+func installedExe() string { return filepath.Join(installDir(), exeName) }
+
+func samePath(a, b string) bool {
+	ca, _ := filepath.Abs(a)
+	cb, _ := filepath.Abs(b)
+	return strings.EqualFold(filepath.Clean(ca), filepath.Clean(cb))
+}
+
+func hiddenCmd(name string, args ...string) *exec.Cmd {
+	c := exec.Command(name, args...)
+	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+	return c
+}
+
+// stopOtherInstances fecha outras cópias do assistente (inclusive a antiga
+// GustaMenu 1.6, que imprimiria em dobro) e tira a antiga do início do Windows.
+func stopOtherInstances() {
+	pid := os.Getpid()
+	for _, name := range []string{exeName, legacyExeName} {
+		_ = hiddenCmd("taskkill", "/F", "/IM", name, "/FI", "PID ne "+itoa(pid)).Run()
+	}
+	if k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.SET_VALUE); err == nil {
+		_ = k.DeleteValue(legacyRunValue)
+		k.Close()
+	}
+}
+
+// ensureInstalled: ao abrir o arquivo baixado (ex.: em Downloads), copia-se
+// para a pasta do usuário, cria atalho no menu Iniciar e registro em
+// "Aplicativos instalados", e reabre de lá. Retorna true se este processo
+// deve encerrar (a cópia instalada assumiu).
+func ensureInstalled() bool {
+	self, err := os.Executable()
+	if err != nil || samePath(self, installedExe()) {
 		return false
 	}
-	singleInstanceHandle = h // mantém vivo pelo tempo de vida do processo
+	stopOtherInstances()
+	if err := os.MkdirAll(installDir(), 0755); err != nil {
+		log.Printf("[install] mkdir: %v", err)
+		return false
+	}
+	var copyErr error
+	for i := 0; i < 6; i++ {
+		if copyErr = copyFile(self, installedExe()); copyErr == nil {
+			break
+		}
+		time.Sleep(700 * time.Millisecond)
+	}
+	if copyErr != nil {
+		log.Printf("[install] copiar: %v — seguindo daqui mesmo", copyErr)
+		return false
+	}
+	registerInstall()
+	if err := exec.Command(installedExe(), "--instalado").Start(); err != nil {
+		log.Printf("[install] abrir cópia instalada: %v", err)
+		return false
+	}
+	log.Printf("[install] instalado em %s", installDir())
 	return true
 }
 
-// setStartWithWindows adiciona ou remove a entrada de inicialização automática no registro.
+func registerInstall() {
+	cfg, _ := loadConfig()
+	setStartWithWindows(cfg.StartWithWindows)
+	createShortcut()
+	if k, _, err := registry.CreateKey(registry.CURRENT_USER, uninstallKey, registry.SET_VALUE); err == nil {
+		_ = k.SetStringValue("DisplayName", "AgenteMenu — Assistente de Impressão")
+		_ = k.SetStringValue("DisplayVersion", appVersion)
+		_ = k.SetStringValue("Publisher", "AgenteMenu (Grupo GustaMenu)")
+		_ = k.SetStringValue("DisplayIcon", installedExe())
+		_ = k.SetStringValue("InstallLocation", installDir())
+		_ = k.SetStringValue("UninstallString", `"`+installedExe()+`" --desinstalar`)
+		_ = k.SetDWordValue("NoModify", 1)
+		_ = k.SetDWordValue("NoRepair", 1)
+		k.Close()
+	}
+}
+
+func shortcutPath() string {
+	return filepath.Join(os.Getenv("APPDATA"), `Microsoft\Windows\Start Menu\Programs`, "AgenteMenu Impressão.lnk")
+}
+
+// createShortcut cria o atalho do menu Iniciar (via WScript.Shell, sem janela).
+func createShortcut() {
+	ps := `$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:AM_LNK);$s.TargetPath=$env:AM_EXE;$s.WorkingDirectory=$env:AM_DIR;$s.Description='AgenteMenu - Assistente de Impressao';$s.Save()`
+	c := hiddenCmd("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps)
+	c.Env = append(os.Environ(), "AM_LNK="+shortcutPath(), "AM_EXE="+installedExe(), "AM_DIR="+installDir())
+	if err := c.Run(); err != nil {
+		log.Printf("[install] atalho: %v", err)
+	}
+}
+
+// uninstall remove início automático, atalho e registro; apaga a pasta ao sair.
+func uninstall() {
+	stopOtherInstances()
+	setStartWithWindows(false)
+	_ = os.Remove(shortcutPath())
+	_ = registry.DeleteKey(registry.CURRENT_USER, uninstallKey)
+	_ = hiddenCmd("cmd", "/C", "timeout /T 3 /NOBREAK >NUL & rmdir /S /Q \""+installDir()+"\"").Start()
+}
+
+// setStartWithWindows liga/desliga a abertura junto com o Windows.
 func setStartWithWindows(enable bool) {
-	subkey, _ := syscall.UTF16PtrFromString(`Software\Microsoft\Windows\CurrentVersion\Run`)
-	var hKey uintptr
-
-	r, _, _ := procRegOpenKeyExW.Call(
-		hkeyCurrentUser,
-		uintptr(unsafe.Pointer(subkey)),
-		0,
-		keySetValue,
-		uintptr(unsafe.Pointer(&hKey)),
-	)
-	if r != 0 {
-		return
-	}
-	defer procRegCloseKey.Call(hKey)
-
-	valueName, _ := syscall.UTF16PtrFromString("GustaMenuPrintAgent")
-
-	if !enable {
-		procRegDeleteValueW.Call(hKey, uintptr(unsafe.Pointer(valueName)))
-		return
-	}
-
-	exePath, err := os.Executable()
+	k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.SET_VALUE)
 	if err != nil {
 		return
 	}
+	defer k.Close()
+	if !enable {
+		_ = k.DeleteValue(runValue)
+		return
+	}
+	exe := installedExe()
+	if _, err := os.Stat(exe); err != nil {
+		exe, _ = os.Executable()
+	}
+	_ = k.SetStringValue(runValue, `"`+exe+`"`)
+}
 
-	// Valor: "C:\...\GustaMenu.PrintAgent.exe"
-	val, _ := syscall.UTF16FromString(`"` + exePath + `"`)
-	procRegSetValueExW.Call(
-		hKey,
-		uintptr(unsafe.Pointer(valueName)),
-		0,
-		regSZ,
-		uintptr(unsafe.Pointer(&val[0])),
-		uintptr(len(val)*2),
-	)
+func copyFile(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0755); err != nil {
+		return err
+	}
+	// Um .exe em uso não pode ser apagado, mas pode ser renomeado.
+	_ = os.Remove(dst + ".old")
+	_ = os.Rename(dst, dst+".old")
+	return os.Rename(tmp, dst)
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
 }

@@ -3,25 +3,29 @@
 package main
 
 import (
+	"bytes"
+	"image/png"
 	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lxn/walk"
+	"github.com/lxn/win"
 )
 
 var (
 	appWindow *walk.MainWindow
 	appTray   *walk.NotifyIcon
 	appWorker *PrintWorker
-	appWidget *FloatingWidget
+	appUI     *UI
 	appAlarm  *Alarm
 )
 
-// runApp inicializa a janela principal oculta, o ícone na bandeja, o círculo
-// flutuante e o worker de impressão.
+// runApp inicializa a janela principal oculta, o ícone na bandeja, a barra
+// do PC e o worker de impressão.
 func runApp() {
 	var err error
 	appWindow, err = walk.NewMainWindow()
@@ -39,63 +43,77 @@ func runApp() {
 	if icon := loadTrayIcon(); icon != nil {
 		_ = appTray.SetIcon(icon)
 	}
-	_ = appTray.SetToolTip("GustaMenu Impressão")
+	_ = appTray.SetToolTip("AgenteMenu — impressão")
 	_ = appTray.SetVisible(true)
 
 	cfg, _ := loadConfig()
 	appWorker = NewPrintWorker(cfg)
 	appAlarm = NewAlarm()
 
-	// Círculo flutuante (GARNET). Continua sempre-no-topo, ao lado do relógio.
-	appWidget, err = NewFloatingWidget(openSettingsDialog, silenceAlarm, testAlarm, quitApp)
+	appUI, err = NewUI(appWindow)
 	if err != nil {
-		log.Printf("widget flutuante indisponível: %v", err)
+		log.Printf("barra indisponível: %v", err)
+	} else {
+		appUI.onSilence = silenceAlarm
+		appUI.onConfigure = func() { appWindow.Synchronize(openSettingsDialog) }
+		appUI.onTestPrint = printTestReceipt
+		appUI.onTestAlarm = testAlarm
+		appUI.onReprint = reprintOrder
+		appUI.onOpenURL = openURL
+		appUI.onQuit = quitApp
 	}
 
 	buildTrayMenu()
 
-	// Status do worker → tooltip da bandeja + círculo.
 	go func() {
 		for status := range appWorker.StatusCh() {
 			s := status
 			appWindow.Synchronize(func() {
-				tip := "GustaMenu — " + s
-				if len(tip) > 63 {
-					tip = tip[:63]
+				tip := "AgenteMenu — " + s
+				if r := []rune(tip); len(r) > 60 {
+					tip = string(r[:60])
 				}
 				_ = appTray.SetToolTip(tip)
 			})
-			if appWidget != nil {
-				appWidget.SetStatus(s)
+			if appUI != nil {
+				appUI.SetStatus(s)
 			}
 		}
 	}()
-
-	// Pedido novo (modo legado, servidor sem eventos) → contador + alarme.
 	go func() {
 		for n := range appWorker.NewOrderCh() {
 			onNewOrder(n)
 		}
 	}()
-
-	// Estágio do pedido (AMARELO = criado, VERDE = pago) → cor + alarme.
 	go func() {
 		for ev := range appWorker.StageCh() {
 			onStageEvent(ev)
 		}
 	}()
-
-	// Saúde do assistente → badge do círculo (verde/vermelho/cinza).
 	go func() {
 		for h := range appWorker.HealthCh() {
-			if appWidget != nil {
-				appWidget.SetHealth(h)
+			if appUI != nil {
+				appUI.SetHealth(h)
 			}
 		}
 	}()
-
-	// Alertas (ex.: falha de impressora) → notificação (balão) na bandeja.
-	// Throttle de 60s para não repetir o aviso a cada pedido na fila.
+	go func() {
+		for d := range appWorker.PanelCh() {
+			if appUI != nil {
+				appUI.SetPanel(d)
+			}
+		}
+	}()
+	go func() {
+		for u := range appWorker.UpdateCh() {
+			maybeUpdate(u, restartAfterUpdate, func(msg string) {
+				if appUI != nil {
+					appUI.Notice(msg)
+				}
+			})
+		}
+	}()
+	// Alertas (ex.: impressora) → balão na bandeja, no máximo 1 por minuto.
 	go func() {
 		var last time.Time
 		for msg := range appWorker.AlertCh() {
@@ -105,18 +123,15 @@ func runApp() {
 			last = time.Now()
 			m := msg
 			appWindow.Synchronize(func() {
-				_ = appTray.ShowWarning("GustaMenu — impressão", m)
+				_ = appTray.ShowWarning("AgenteMenu — impressão", m)
 			})
 		}
 	}()
 
 	appWorker.Start()
 
-	// Abre a configuração automaticamente se não estiver configurado — mas só
-	// DEPOIS que o loop principal iniciar. Chamar o diálogo modal antes do
-	// Run() faz o app fechar ao clicar em Salvar (o fim do loop modal, sendo o
-	// único loop ativo, encerra a thread). Via Synchronize ele roda aninhado
-	// no Run() e, ao fechar, o app continua residente na bandeja.
+	// Sem configuração: abre o formulário depois que o loop principal começar
+	// (modal antes do Run() fecharia o app ao salvar).
 	if !cfg.IsValid() {
 		appWindow.Synchronize(openSettingsDialog)
 	}
@@ -124,83 +139,72 @@ func runApp() {
 	appWindow.Run()
 }
 
-// onNewOrder dispara o alarme e o flash ao receber pedidos novos (modo
-// legado, quando o servidor ainda não envia eventos de estágio).
+// onNewOrder: modo legado (servidor sem eventos de estágio).
 func onNewOrder(n int) {
 	cfg, _ := loadConfig()
-	if appWidget != nil {
-		appWidget.Show() // garante que o círculo reaparece se estava escondido
-		appWidget.AddCount(n)
-		appWidget.SetFlashLabels("PEDIDO!", "NOVO")
-		appWidget.StartFlash(cfg.NormalizedAlarmSeconds())
+	if appUI != nil {
+		appUI.ShowBar()
+		appUI.SetStage("criado", "", n)
+		appUI.StartFlash(cfg.NormalizedAlarmSeconds())
 	}
 	if cfg.AlarmEnabled {
 		appAlarm.Start(cfg.NormalizedAlarmSeconds())
 	}
 }
 
-// onStageEvent aplica o estágio do pedido no círculo: amarelo (criado) ou
-// verde (pago), com alarme sonoro conforme o lojista configurou no painel
-// (e respeitando o liga/desliga local do alarme). Padrão iFood: o alarme de
-// estágio toca SEM limite de tempo, até o lojista agir — clique no círculo,
-// menu Silenciar ou aceite do pedido no painel (estágio "aceito").
+// onStageEvent: amarelo (criado) ou verde (pago), com alarme conforme o
+// painel da loja. Toca até o lojista agir: clique na barra, Silenciar ou
+// aceite do pedido no painel (estágio "aceito").
 func onStageEvent(ev StageEvent) {
 	if ev.Estagio == "aceito" {
-		// Pedido aceito no painel: a atenção já foi dada — silencia o
-		// alarme/flash e devolve o círculo ao repouso.
 		silenceAlarm()
-		if appWidget != nil {
-			appWidget.SetStage("")
+		if appUI != nil {
+			appUI.SetStage("", "", 0)
 		}
 		return
 	}
-
 	cfg, _ := loadConfig()
-	if appWidget != nil {
-		appWidget.Show()
-		if ev.Estagio == "criado" {
-			appWidget.AddCount(ev.Count)
-		}
-		appWidget.SetStage(ev.Estagio)
-		if ev.Estagio == "pago" {
-			appWidget.SetFlashLabels("PAGO!", "PEDIDO")
-		} else {
-			appWidget.SetFlashLabels("PEDIDO!", "NOVO")
-		}
-		appWidget.StartFlash(0)
+	if appUI != nil {
+		appUI.ShowBar()
+		appUI.SetStage(ev.Estagio, ev.Codigo, ev.Count)
+		appUI.StartFlash(0)
 	}
 	if ev.Alarm && cfg.AlarmEnabled {
 		appAlarm.Start(0)
 	}
 }
 
-// silenceAlarm para o alarme sonoro e o flash visual.
 func silenceAlarm() {
 	if appAlarm != nil {
 		appAlarm.Stop()
 	}
-	if appWidget != nil {
-		appWidget.StopFlash()
+	if appUI != nil {
+		appUI.StopFlash()
 	}
 }
 
-// showWidget traz o círculo de volta à tela (caso o usuário o tenha fechado).
-func showWidget() {
-	if appWidget != nil {
-		appWidget.Show()
-	}
-}
-
-// testAlarm dispara o alarme de teste (som + flash).
 func testAlarm() {
 	cfg, _ := loadConfig()
-	if appWidget != nil {
-		appWidget.StartFlash(cfg.NormalizedAlarmSeconds())
+	if appUI != nil {
+		appUI.StartFlash(cfg.NormalizedAlarmSeconds())
 	}
 	appAlarm.Start(cfg.NormalizedAlarmSeconds())
 }
 
-// quitApp encerra o assistente por completo.
+// reprintOrder pede ao servidor para pôr o pedido de novo na fila; ele sai
+// na próxima consulta (que antecipamos).
+func reprintOrder(pedidoID int, codigo string) {
+	go func() {
+		cfg := appWorker.Config()
+		if err := postAction(cfg, "reimprimir", pedidoID); err != nil {
+			appUI.Notice("Não deu para reimprimir " + codigo + ": " + err.Error())
+			return
+		}
+		appUI.Notice("Reimpressão do pedido " + codigo + " enviada para a fila")
+		appWorker.Kick()
+	}()
+}
+
 func quitApp() {
 	silenceAlarm()
 	if appTray != nil {
@@ -212,6 +216,14 @@ func quitApp() {
 	walk.App().Exit(0)
 }
 
+// restartAfterUpdate: a versão nova já foi aberta e espera esta fechar.
+func restartAfterUpdate() {
+	appWindow.Synchronize(func() {
+		log.Printf("[update] encerrando a versão %s", appVersion)
+		quitApp()
+	})
+}
+
 func buildTrayMenu() {
 	addAction := func(text string, handler func()) {
 		a := walk.NewAction()
@@ -219,42 +231,66 @@ func buildTrayMenu() {
 		a.Triggered().Attach(handler)
 		_ = appTray.ContextMenu().Actions().Add(a)
 	}
-
-	addAction("Configurar", openSettingsDialog)
-	addAction("Mostrar círculo", showWidget)
+	addAction("Mostrar barra e pedidos de hoje", func() {
+		if appUI != nil {
+			appUI.ShowBar()
+			appUI.ShowPanel(true)
+		}
+	})
+	addAction("Abrir painel da loja (navegador)", func() {
+		if appUI != nil {
+			appUI.openStore()
+		}
+	})
+	addAction("Configurar…", openSettingsDialog)
 	addAction("Imprimir teste", printTestReceipt)
 	addAction("Silenciar alarme", silenceAlarm)
 	addAction("Abrir log", openLogFile)
 	_ = appTray.ContextMenu().Actions().Add(walk.NewSeparatorAction())
-	addAction("Sair", quitApp)
+	addAction("Sair do assistente", quitApp)
 
 	appTray.MouseDown().Attach(func(_, _ int, btn walk.MouseButton) {
-		if btn == walk.LeftButton {
-			openSettingsDialog()
+		if btn == walk.LeftButton && appUI != nil {
+			appUI.ShowBar()
+			appUI.ShowPanel(true)
 		}
 	})
 }
 
 func openSettingsDialog() {
 	current, _ := loadConfig()
-	// A gravação (saveConfig + UpdateConfig + autostart) acontece DENTRO do
-	// diálogo, no clique em Salvar, antes do fechamento — garante persistir.
 	if ok, newCfg := runSettingsDialog(appWindow, current); ok {
 		log.Printf("Configuração salva. Impressora: %q", newCfg.Printer)
+		appWorker.Kick()
 	}
 }
 
+// printTestReceipt imprime direto na impressora configurada (não depende da internet).
 func printTestReceipt() {
-	cfg, _ := loadConfig()
-	receipt := "GustaMenu\r\nCUPOM NAO FISCAL\r\nTeste de impressao\r\n" +
-		time.Now().Format("02/01/2006 15:04") + "\r\n\r\n"
+	go func() {
+		cfg, _ := loadConfig()
+		receipt := "AgenteMenu\r\nTESTE DE IMPRESSAO\r\n------------------------------\r\n" +
+			time.Now().Format("02/01/2006 15:04") + "\r\nAssistente " + appVersion + "\r\nImpressora funcionando.\r\n\r\n\r\n"
+		job := PrintJob{CodigoPedido: "TESTE", PaperWidth: 80, Copies: 1, ReceiptText: receipt}
+		if err := printJob(cfg, job); err != nil {
+			appWindow.Synchronize(func() {
+				walk.MsgBox(appWindow, "Falha no teste", err.Error(), walk.MsgBoxIconWarning)
+			})
+			return
+		}
+		if appUI != nil {
+			appUI.Notice("Teste enviado para a impressora")
+		}
+	}()
+}
 
-	job := PrintJob{CodigoPedido: "TESTE", PaperWidth: 80, Copies: 1, ReceiptText: receipt}
-	if err := printJob(cfg, job); err != nil {
-		walk.MsgBox(appWindow, "Falha no teste", err.Error(), walk.MsgBoxIconWarning)
-	} else {
-		walk.MsgBox(appWindow, "GustaMenu", "Teste enviado para a impressora.", walk.MsgBoxIconInformation)
+func openURL(url string) {
+	if !strings.HasPrefix(url, "https://") {
+		return
 	}
+	verb, _ := syscall.UTF16PtrFromString("open")
+	u, _ := syscall.UTF16PtrFromString(url)
+	win.ShellExecute(0, verb, u, nil, nil, win.SW_SHOWNORMAL)
 }
 
 func openLogFile() {
@@ -265,14 +301,13 @@ func openLogFile() {
 	_ = exec.Command("notepad.exe", path).Start()
 }
 
-// loadTrayIcon tenta carregar o ícone do mesmo diretório do executável.
+// loadTrayIcon usa o rosto da Dora embutido no .exe (não precisa de .ico ao lado).
 func loadTrayIcon() *walk.Icon {
-	exePath, err := os.Executable()
+	img, err := png.Decode(bytes.NewReader(doraPNG))
 	if err != nil {
 		return nil
 	}
-	icoPath := filepath.Join(filepath.Dir(exePath), "gustamenu.ico")
-	icon, err := walk.NewIconFromFile(icoPath)
+	icon, err := walk.NewIconFromImageForDPI(img, 96)
 	if err != nil {
 		return nil
 	}

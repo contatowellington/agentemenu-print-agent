@@ -1,5 +1,5 @@
 *.exe
-installer/Output/
+
 *.bak-*
 
 # rsrc.syso (manifesto Common-Controls + icone) e versionado de proposito:
