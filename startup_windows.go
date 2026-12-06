@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -135,6 +136,7 @@ func registerInstall() {
 	cfg, _ := loadConfig()
 	setStartWithWindows(cfg.StartWithWindows)
 	createShortcut()
+	ensureDesktopShortcut()
 	if k, _, err := registry.CreateKey(registry.CURRENT_USER, uninstallKey, registry.SET_VALUE); err == nil {
 		_ = k.SetStringValue("DisplayName", "AgenteMenu — Assistente de Impressão")
 		_ = k.SetStringValue("DisplayVersion", appVersion)
@@ -152,14 +154,60 @@ func shortcutPath() string {
 	return filepath.Join(os.Getenv("APPDATA"), `Microsoft\Windows\Start Menu\Programs`, "AgenteMenu Impressão.lnk")
 }
 
+// desktopShortcutPath: área de trabalho real do usuário (inclusive quando o OneDrive a redireciona).
+func desktopShortcutPath() string {
+	dir, err := windows.KnownFolderPath(windows.FOLDERID_Desktop, 0)
+	if err != nil || dir == "" {
+		dir = filepath.Join(os.Getenv("USERPROFILE"), "Desktop")
+	}
+	return filepath.Join(dir, "AgenteMenu Impressão.lnk")
+}
+
 // createShortcut cria o atalho do menu Iniciar (via WScript.Shell, sem janela).
 func createShortcut() {
-	ps := `$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:AM_LNK);$s.TargetPath=$env:AM_EXE;$s.WorkingDirectory=$env:AM_DIR;$s.Description='AgenteMenu - Assistente de Impressao';$s.Save()`
+	makeShortcut(shortcutPath())
+}
+
+func makeShortcut(lnk string) bool {
+	ps := `$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:AM_LNK);$s.TargetPath=$env:AM_EXE;$s.WorkingDirectory=$env:AM_DIR;$s.IconLocation=$env:AM_EXE+',0';$s.Description='AgenteMenu - Assistente de Impressao';$s.Save()`
 	c := hiddenCmd("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps)
-	c.Env = append(os.Environ(), "AM_LNK="+shortcutPath(), "AM_EXE="+installedExe(), "AM_DIR="+installDir())
+	c.Env = append(os.Environ(), "AM_LNK="+lnk, "AM_EXE="+installedExe(), "AM_DIR="+installDir())
 	if err := c.Run(); err != nil {
-		log.Printf("[install] atalho: %v", err)
+		log.Printf("[install] atalho %s: %v", lnk, err)
+		return false
 	}
+	return true
+}
+
+// ensureDesktopShortcut põe o ícone na área de trabalho uma única vez (marca no registro);
+// se o lojista apagar o ícone, o assistente respeita e não recria.
+func ensureDesktopShortcut() {
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, uninstallKey, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	if v, _, err := k.GetIntegerValue("AtalhoAreaDeTrabalho"); err == nil && v == 1 {
+		return
+	}
+	if makeShortcut(desktopShortcutPath()) {
+		_ = k.SetDWordValue("AtalhoAreaDeTrabalho", 1)
+		log.Printf("[install] ícone criado na área de trabalho")
+	}
+}
+
+// refreshInstall roda a cada abertura da cópia instalada: versão em "Aplicativos instalados"
+// e ícone da área de trabalho para quem atualizou de uma versão anterior.
+func refreshInstall() {
+	self, err := os.Executable()
+	if err != nil || !samePath(self, installedExe()) {
+		return
+	}
+	if k, err := registry.OpenKey(registry.CURRENT_USER, uninstallKey, registry.SET_VALUE); err == nil {
+		_ = k.SetStringValue("DisplayVersion", appVersion)
+		k.Close()
+	}
+	ensureDesktopShortcut()
 }
 
 // uninstall remove início automático, atalho e registro; apaga a pasta ao sair.
@@ -167,6 +215,7 @@ func uninstall() {
 	stopOtherInstances()
 	setStartWithWindows(false)
 	_ = os.Remove(shortcutPath())
+	_ = os.Remove(desktopShortcutPath())
 	_ = registry.DeleteKey(registry.CURRENT_USER, uninstallKey)
 	_ = hiddenCmd("cmd", "/C", "timeout /T 3 /NOBREAK >NUL & rmdir /S /Q \""+installDir()+"\"").Start()
 }

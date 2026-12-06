@@ -9,7 +9,7 @@ import (
 )
 
 // Versão do Assistente de Impressão AgenteMenu.
-const appVersion = "1.7.1"
+const appVersion = "1.7.2"
 
 func hasArg(a string) bool {
 	for _, x := range os.Args[1:] {
@@ -46,5 +46,10 @@ func main() {
 		return
 	}
 	cleanupOldUpdate()
+	if !dev {
+		// 1.7.2: quem veio pela atualização automática também ganha o ícone na área de trabalho
+		// (uma vez só: se o lojista apagar, não volta) e a versão certa em "Aplicativos instalados".
+		go refreshInstall()
+	}
 	runApp()
 }
