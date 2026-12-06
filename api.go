@@ -18,6 +18,8 @@ type PrintJob struct {
 	ReceiptText  string `json:"receipt_text"`
 	Attempts     int    `json:"attempts"`
 	CreatedAt    string `json:"created_at"`
+	// Impressora do setor (comanda da cozinha/bar). Vazio = impressora padrão do assistente.
+	Printer string `json:"printer"`
 }
 
 // AgentSettings são as configurações de alarme por estágio definidas pelo
@@ -157,6 +159,18 @@ func reportJob(cfg Config, jobID int, status, errMsg string) error {
 		return fmt.Errorf("report retornou status %d", resp.StatusCode)
 	}
 
+	return nil
+}
+
+// reportPrinters envia a lista de impressoras instaladas (para o painel da
+// loja escolher a impressora de cada setor de preparo).
+func reportPrinters(cfg Config, names []string) error {
+	body, _ := json.Marshal(map[string]any{"device_token": cfg.DeviceToken, "acao": "impressoras", "impressoras": names})
+	resp, err := httpClient.Post(cfg.APIEndpoint, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
 	return nil
 }
 

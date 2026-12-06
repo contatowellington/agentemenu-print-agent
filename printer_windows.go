@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -238,4 +239,14 @@ func rawPrint(printerName string, data []byte) error {
 	}
 
 	return nil
+}
+
+// hasPrinter diz se a impressora está instalada neste PC (sem diferenciar maiúsculas).
+func hasPrinter(name string) bool {
+	for _, p := range installedPrinters() {
+		if strings.EqualFold(p, name) {
+			return true
+		}
+	}
+	return false
 }

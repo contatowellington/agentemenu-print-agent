@@ -9,7 +9,7 @@ import (
 )
 
 // Versão do Assistente de Impressão AgenteMenu.
-const appVersion = "1.7.0"
+const appVersion = "1.7.1"
 
 func hasArg(a string) bool {
 	for _, x := range os.Args[1:] {

@@ -294,6 +294,7 @@ func (u *UI) wireBar() {
 		}
 		add("Abrir pedidos de hoje", func() { u.ShowPanel(true) })
 		add("Abrir painel da loja (navegador)", func() { u.openStore() })
+		add("Abrir Painel da Cozinha (navegador)", func() { u.openKitchen() })
 		add("Imprimir teste", func() { u.onTestPrint() })
 		add("Testar alarme", func() { u.onTestAlarm() })
 		add("Silenciar alarme", func() { u.onSilence() })
@@ -341,6 +342,14 @@ func (u *UI) contentH() int {
 		return 0
 	}
 	return len(u.panel.Pedidos) * u.px(rowH+6)
+}
+
+func (u *UI) openKitchen() {
+	url := "https://agentemenu.com.br/admin/cozinha.php"
+	if u.panel != nil && strings.HasPrefix(u.panel.PainelURL, "https://") {
+		url = strings.Replace(u.panel.PainelURL, "/admin/orders.php", "/admin/cozinha.php", 1)
+	}
+	u.onOpenURL(url)
 }
 
 func (u *UI) openStore() {

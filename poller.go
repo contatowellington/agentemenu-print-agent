@@ -49,6 +49,8 @@ type PrintWorker struct {
 	printerBad bool
 	// lastHealth: último estado de saúde enviado (de-dupe do canal).
 	lastHealth string
+	// printersSent: lista de impressoras já enviada ao servidor nesta sessão.
+	printersSent bool
 }
 
 // NewPrintWorker cria um novo worker com a configuração inicial.
@@ -75,6 +77,7 @@ func (w *PrintWorker) UpdateConfig(cfg Config) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.cfg = cfg
+	w.printersSent = false
 }
 
 // StatusCh retorna o canal de mensagens de status (read-only).
@@ -171,6 +174,14 @@ func (w *PrintWorker) run() {
 
 func (w *PrintWorker) doPoll(cfg Config) {
 	resp, err := fetchJobs(cfg)
+	if err == nil && !w.printersSent {
+		w.printersSent = true
+		go func() {
+			if e := reportPrinters(cfg, installedPrinters()); e != nil {
+				log.Printf("[impressoras] %v", e)
+			}
+		}()
+	}
 	if err != nil {
 		w.pollFailed = true
 		w.signalHealth("erro")
@@ -282,6 +293,16 @@ func (w *PrintWorker) doJob(cfg Config, job PrintJob) {
 	}
 	if copies > 5 {
 		copies = 5
+	}
+
+	// Comanda de setor com impressora própria (ex.: cozinha). Se ela não
+	// estiver instalada neste PC, sai na impressora padrão — melhor que perder.
+	if job.Printer != "" {
+		if hasPrinter(job.Printer) {
+			cfg.Printer = job.Printer
+		} else {
+			log.Printf("[job %d] impressora do setor %q não encontrada — usando a padrão", job.ID, job.Printer)
+		}
 	}
 
 	var printErr error

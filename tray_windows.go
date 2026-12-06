@@ -242,6 +242,11 @@ func buildTrayMenu() {
 			appUI.openStore()
 		}
 	})
+	addAction("Abrir Painel da Cozinha (navegador)", func() {
+		if appUI != nil {
+			appUI.openKitchen()
+		}
+	})
 	addAction("Configurar…", openSettingsDialog)
 	addAction("Imprimir teste", printTestReceipt)
 	addAction("Silenciar alarme", silenceAlarm)
