@@ -32,9 +32,19 @@ func runApp() {
 	if err != nil {
 		log.Fatalf("mainWindow: %v", err)
 	}
+	// 1.7.3: ao fechar um diálogo, o walk reexibe a janela dona (SWP_SHOWWINDOW) e roda o layout dela;
+	// sem layout isso dava nil pointer e fechava o assistente ao salvar o código.
+	_ = appWindow.SetLayout(walk.NewVBoxLayout())
 	appWindow.SetVisible(false)
 
-	appTray, err = walk.NewNotifyIcon(appWindow)
+	// Ícone na bandeja: o Windows às vezes recusa logo após o login/reinício — tenta de novo em vez de fechar.
+	for i := 0; i < 10; i++ {
+		if appTray, err = walk.NewNotifyIcon(appWindow); err == nil {
+			break
+		}
+		log.Printf("notifyIcon (tentativa %d): %v", i+1, err)
+		time.Sleep(2 * time.Second)
+	}
 	if err != nil {
 		log.Fatalf("notifyIcon: %v", err)
 	}
@@ -264,9 +274,16 @@ func buildTrayMenu() {
 
 func openSettingsDialog() {
 	current, _ := loadConfig()
-	if ok, newCfg := runSettingsDialog(appWindow, current); ok {
+	ok, newCfg := runSettingsDialog(appWindow, current)
+	appWindow.SetVisible(false) // o walk reexibe a janela dona ao fechar o diálogo
+	if ok {
 		log.Printf("Configuração salva. Impressora: %q", newCfg.Printer)
 		appWorker.Kick()
+		if appUI != nil {
+			appUI.ShowBar()
+			appUI.Notice("Código salvo! Conectando à loja…")
+		}
+		_ = appTray.ShowInfo("AgenteMenu — impressão", "Código salvo. O assistente continua aberto: a barra fica no canto da tela e o ícone da Dora perto do relógio.")
 	}
 }
 
@@ -306,7 +323,7 @@ func openLogFile() {
 	_ = exec.Command("notepad.exe", path).Start()
 }
 
-// loadTrayIcon usa o rosto da Dora embutido no .exe (não precisa de .ico ao lado).
+// loadTrayIcon usa o rosto do Menuzinho embutido no .exe (não precisa de .ico ao lado).
 func loadTrayIcon() *walk.Icon {
 	img, err := png.Decode(bytes.NewReader(doraPNG))
 	if err != nil {

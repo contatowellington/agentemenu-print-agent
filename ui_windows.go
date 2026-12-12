@@ -21,7 +21,8 @@ import (
 // rouba o foco do que a loja está digitando, e um PAINEL lateral (380 px)
 // que abre ao clicar na barra, com o resumo do dia e os pedidos de hoje.
 
-//go:embed assets/dora96.png
+// 1.7.3: ícone = Menuzinho (mascote do AgenteMenu)
+//go:embed assets/menuzinho96.png
 var doraPNG []byte
 
 var procCreateRoundRectRgn = syscall.NewLazyDLL("gdi32.dll").NewProc("CreateRoundRectRgn")
